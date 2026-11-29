@@ -23,7 +23,7 @@ export default function Home() {
 
       <p className="mb-4">
         I&apos;m passionate about technology, deep thinking, and great culture. I've bet on enough stupid ideas to be getting closer to
-       some tested-to-be-right ones.
+       some tested-to-be-right ones. I am a Christian and I love listening to gospels and chants alot.
       </p>
       <p className="mb-4">
         I was a Graphics Designer before deciding to change my bets to development, as I loved creating and manipulating things. I worked at
@@ -44,8 +44,11 @@ export default function Home() {
         <li>
           <a href="mailto:gamertechs.defi@gmail.com">Email me</a>
         </li>
+         <li>
+          <Link href="/listenings">Check out what I listen to</Link>
+        </li>
         <li>
-          <a href="/projects">View a list of projects I failed at and working on</a>
+          <a href="/projects">View a list of my failures and pending progresses</a>
         </li>
       </ul>
 

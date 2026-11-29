@@ -20,6 +20,7 @@ export const metadata: Metadata = {
 
 const navLinks = [
   { href: "/projects", label: "Projects" },
+  { href: "/listenings", label: "Listenings"}
 ];
 
 export default function RootLayout({
