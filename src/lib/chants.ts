@@ -13,7 +13,7 @@ const REVALIDATE_SECONDS = 3600;
 /**
  * Loads the chant list from the R2 bucket.
  *
- * Public r2.dev URLs can serve objects but cannot list them, so the list
+ * The public bucket URL (R2_URL) can serve objects but cannot list them, so the list
  * comes from one of two sources:
  *  1. The S3-compatible API, when R2_ACCOUNT_ID and R2_BUCKET are set along
  *     with either R2_API_KEY (an R2 API token) or R2_ACCESS_KEY_ID +

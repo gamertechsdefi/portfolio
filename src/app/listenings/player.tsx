@@ -321,7 +321,7 @@ export function ChantPlayer({ chants }: { chants: Chant[] }) {
     const err = e.currentTarget.error;
     if (!current || !err || err.code === MediaError.MEDIA_ERR_ABORTED) return;
     setLoading(false);
-    // Network drops, throttled requests (r2.dev is rate-limited) and the odd
+    // Network drops, throttled requests and the odd
     // decode hiccup are usually transient: retry before marking it broken.
     if (recover("error")) return;
     giveUp();
