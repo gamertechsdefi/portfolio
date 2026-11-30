@@ -6,6 +6,11 @@ import type { Chant } from "@/lib/chants";
 type Repeat = "off" | "all" | "one";
 const STORAGE_KEY = "listenings:v1";
 
+/** How many times to reconnect a track before calling it unavailable. */
+const MAX_RETRIES = 4;
+/** Playing but no progress for this long → reconnect. */
+const STALL_MS = 15_000;
+
 function fmt(s: number) {
   if (!Number.isFinite(s) || s < 0) return "0:00";
   const m = Math.floor(s / 60);
@@ -15,9 +20,21 @@ function fmt(s: number) {
 
 export function ChantPlayer({ chants }: { chants: Chant[] }) {
   const audioRef = useRef<HTMLAudioElement>(null);
+  /** true while the listener wants sound (cleared only by an explicit pause) */
   const autoplay = useRef(false);
   const resumeAt = useRef(0);
+  /** last real playback position on this track (survives a reload) */
+  const lastPos = useRef(0);
+  /** longest duration reported for this track; a stream cut short shrinks it */
+  const maxDuration = useRef(0);
+  const retry = useRef({ key: "", count: 0, at: -1 });
+  const retryTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const stallTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const trackKey = useRef("");
+  const failedRef = useRef<Set<string>>(new Set());
 
+  const [ready, setReady] = useState(false);
+  const [reconnecting, setReconnecting] = useState(false);
   const [index, setIndex] = useState(0);
   const [playing, setPlaying] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -33,24 +50,28 @@ export function ChantPlayer({ chants }: { chants: Chant[] }) {
 
   const current = chants[index];
 
-  /* restore last session (per-browser convenience only) */
+  /* restore last session (per-browser convenience only). The <audio> gets no
+     src until this has run, so the saved position lands on the right track. */
   useEffect(() => {
     try {
       const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "null");
-      if (!saved) return;
-      const i = chants.findIndex((c) => c.key === saved.key);
-      if (i >= 0) {
-        setIndex(i);
-        resumeAt.current = Number(saved.time) || 0;
+      if (saved) {
+        const i = chants.findIndex((c) => c.key === saved.key);
+        if (i >= 0) {
+          setIndex(i);
+          resumeAt.current = Number(saved.time) || 0;
+        }
+        if (typeof saved.volume === "number") setVolume(saved.volume);
+        if (typeof saved.shuffle === "boolean") setShuffle(saved.shuffle);
+        if (["off", "all", "one"].includes(saved.repeat))
+          setRepeat(saved.repeat);
       }
-      if (typeof saved.volume === "number") setVolume(saved.volume);
-      if (typeof saved.shuffle === "boolean") setShuffle(saved.shuffle);
-      if (["off", "all", "one"].includes(saved.repeat)) setRepeat(saved.repeat);
     } catch {}
+    setReady(true);
   }, [chants]);
 
   useEffect(() => {
-    if (!current) return;
+    if (!current || !ready) return;
     try {
       localStorage.setItem(
         STORAGE_KEY,
@@ -63,7 +84,7 @@ export function ChantPlayer({ chants }: { chants: Chant[] }) {
         }),
       );
     } catch {}
-  }, [current, time, volume, shuffle, repeat]);
+  }, [current, ready, time, volume, shuffle, repeat]);
 
   /* keep the element in sync with state */
   useEffect(() => {
@@ -85,48 +106,179 @@ export function ChantPlayer({ chants }: { chants: Chant[] }) {
   // biome-ignore lint/correctness/useExhaustiveDependencies: runs on track change only
   useEffect(() => {
     const a = audioRef.current;
-    if (!a || !current) return;
+    if (!a || !current || !ready) return;
+    trackKey.current = current.key;
+    clearTimers();
+    lastPos.current = 0;
+    maxDuration.current = 0;
+    retry.current = { key: current.key, count: 0, at: -1 };
+    setReconnecting(false);
     setTime(0);
     setDuration(0);
     setBuffered(0);
     if (autoplay.current) {
       a.play().catch(() => setPlaying(false));
     }
-  }, [current?.url]);
+  }, [current?.url, ready]);
 
+  useEffect(
+    () => () => {
+      clearTimeout(retryTimer.current);
+      clearTimeout(stallTimer.current);
+    },
+    [],
+  );
+
+  function clearTimers() {
+    clearTimeout(retryTimer.current);
+    clearTimeout(stallTimer.current);
+  }
+
+  function setFailedKey(key: string, broken: boolean) {
+    const s = new Set(failedRef.current);
+    if (broken) s.add(key);
+    else s.delete(key);
+    failedRef.current = s;
+    setFailed(s);
+  }
+
+  /** Next playable track in `dir`, skipping ones that failed; `index` if none. */
   function pickNext(dir: 1 | -1) {
-    if (chants.length < 2) return index;
+    const n = chants.length;
+    const ok = (i: number) =>
+      i !== index && !failedRef.current.has(chants[i].key);
     if (shuffle) {
-      let n = index;
-      while (n === index) n = Math.floor(Math.random() * chants.length);
-      return n;
+      const pool = chants.map((_, i) => i).filter(ok);
+      return pool.length
+        ? pool[Math.floor(Math.random() * pool.length)]
+        : index;
     }
-    return (index + dir + chants.length) % chants.length;
+    for (let s = 1; s < n; s++) {
+      const i = (index + dir * s + n) % n;
+      if (ok(i)) return i;
+    }
+    return index;
   }
 
   function playAt(i: number) {
     autoplay.current = true;
     resumeAt.current = 0;
+    const chant = chants[i];
+    if (chant && failedRef.current.has(chant.key)) {
+      // the listener asked for it explicitly: give it a fresh try
+      setFailedKey(chant.key, false);
+    }
     if (i === index) {
       const a = audioRef.current;
-      if (a) {
-        a.currentTime = 0;
-        a.play().catch(() => {});
-      }
+      if (!a) return;
+      retry.current = { key: chant?.key ?? "", count: 0, at: -1 };
+      if (a.error) a.load();
+      else a.currentTime = 0;
+      a.play().catch(() => {});
     } else {
       setIndex(i);
     }
   }
 
+  function play() {
+    const a = audioRef.current;
+    if (!a) return;
+    autoplay.current = true;
+    if (a.error || (current && failedRef.current.has(current.key))) {
+      // the track errored earlier; reload it where we left off
+      if (current) setFailedKey(current.key, false);
+      retry.current = { key: current?.key ?? "", count: 0, at: -1 };
+      resumeAt.current = lastPos.current;
+      a.load();
+    }
+    a.play().catch(() => setPlaying(false));
+  }
+
+  function pause() {
+    autoplay.current = false;
+    clearTimers();
+    setReconnecting(false);
+    audioRef.current?.pause();
+  }
+
   function toggle() {
     const a = audioRef.current;
     if (!a) return;
-    if (a.paused) {
-      autoplay.current = true;
-      a.play().catch(() => setPlaying(false));
-    } else {
-      a.pause();
+    if (a.paused) play();
+    else pause();
+  }
+
+  /**
+   * Reload the current track and carry on from where it stopped, with
+   * exponential backoff. Large files over a flaky connection drop out now and
+   * then; that shouldn't count as the track being broken. Returns false once
+   * retries are used up.
+   */
+  function recover(reason: "error" | "ended" | "stall") {
+    const a = audioRef.current;
+    if (!a || !current) return false;
+    const key = current.key;
+    const pos = Math.max(a.currentTime || 0, lastPos.current);
+    const r =
+      retry.current.key === key ? retry.current : { key, count: 0, at: -1 };
+    if (r.count >= MAX_RETRIES) return false;
+    // ended again at the same spot after a reload: that's the real end
+    if (reason === "ended" && r.count > 0 && Math.abs(pos - r.at) < 5)
+      return false;
+
+    setReconnecting(true);
+    clearTimers();
+
+    const run = () => {
+      if (trackKey.current !== key || audioRef.current !== a) return;
+      resumeAt.current = pos;
+      a.load();
+      if (autoplay.current) a.play().catch(() => {});
+    };
+
+    if (typeof navigator !== "undefined" && navigator.onLine === false) {
+      // offline: don't burn retries, just wait for the connection
+      window.addEventListener("online", run, { once: true });
+      return true;
     }
+
+    retry.current = { key, count: r.count + 1, at: pos };
+    retryTimer.current = setTimeout(run, 1000 * 2 ** r.count); // 1s, 2s, 4s, 8s
+    return true;
+  }
+
+  /** Give up on the current track and move on (if the listener wants sound). */
+  function giveUp() {
+    if (!current) return;
+    clearTimers();
+    setReconnecting(false);
+    setLoading(false);
+    setFailedKey(current.key, true);
+    if (!autoplay.current) return;
+    const n = pickNext(1);
+    if (n === index) {
+      autoplay.current = false;
+      setPlaying(false);
+    } else {
+      playAt(n);
+    }
+  }
+
+  function watchForStall() {
+    const a = audioRef.current;
+    clearTimeout(stallTimer.current);
+    if (!a || a.paused || !autoplay.current) return;
+    const at = a.currentTime;
+    stallTimer.current = setTimeout(() => {
+      if (
+        autoplay.current &&
+        !a.paused &&
+        a.readyState < HTMLMediaElement.HAVE_FUTURE_DATA &&
+        Math.abs(a.currentTime - at) < 0.5
+      ) {
+        if (!recover("stall")) giveUp();
+      }
+    }, STALL_MS);
   }
 
   const next = () => playAt(pickNext(1));
@@ -148,20 +300,31 @@ export function ChantPlayer({ chants }: { chants: Chant[] }) {
   }
 
   function onEnded() {
+    const a = audioRef.current;
+    // A dropped connection can make the browser think the file is over.
+    // If we stopped well short of the real length, reconnect and resume.
+    const pos = Math.max(a?.currentTime ?? 0, lastPos.current);
+    if (maxDuration.current - pos > 5 && recover("ended")) return;
+
+    clearTimers();
+    setReconnecting(false);
     const isLast = !shuffle && index === chants.length - 1;
     if (repeat === "off" && isLast) {
+      autoplay.current = false;
       setPlaying(false);
       return;
     }
     next();
   }
 
-  function onError() {
-    if (!current) return;
-    setFailed((s) => new Set(s).add(current.key));
+  function onError(e: React.SyntheticEvent<HTMLAudioElement>) {
+    const err = e.currentTarget.error;
+    if (!current || !err || err.code === MediaError.MEDIA_ERR_ABORTED) return;
     setLoading(false);
-    // skip forward if the user was listening, unless every track is broken
-    if (autoplay.current && failed.size + 1 < chants.length) next();
+    // Network drops, throttled requests (r2.dev is rate-limited) and the odd
+    // decode hiccup are usually transient: retry before marking it broken.
+    if (recover("error")) return;
+    giveUp();
   }
 
   /* keyboard shortcuts */
@@ -206,8 +369,8 @@ export function ChantPlayer({ chants }: { chants: Chant[] }) {
       album: "Chants",
     });
     const ms = navigator.mediaSession;
-    ms.setActionHandler("play", toggle);
-    ms.setActionHandler("pause", toggle);
+    ms.setActionHandler("play", play);
+    ms.setActionHandler("pause", pause);
     ms.setActionHandler("nexttrack", next);
     ms.setActionHandler("previoustrack", prev);
     ms.setActionHandler(
@@ -236,24 +399,52 @@ export function ChantPlayer({ chants }: { chants: Chant[] }) {
       {/* biome-ignore lint/a11y/useMediaCaption: music, no spoken captions */}
       <audio
         ref={audioRef}
-        src={current?.url}
+        src={ready ? current?.url : undefined}
         preload="metadata"
         onPlay={() => setPlaying(true)}
-        onPause={() => setPlaying(false)}
-        onWaiting={() => setLoading(true)}
-        onPlaying={() => setLoading(false)}
+        onPause={() => {
+          setPlaying(false);
+          clearTimeout(stallTimer.current);
+        }}
+        onWaiting={() => {
+          setLoading(true);
+          watchForStall();
+        }}
+        onStalled={watchForStall}
+        onPlaying={() => {
+          setLoading(false);
+          setReconnecting(false);
+          clearTimeout(stallTimer.current);
+        }}
         onCanPlay={() => setLoading(false)}
         onLoadedMetadata={(e) => {
           const a = e.currentTarget;
           setDuration(a.duration);
+          if (Number.isFinite(a.duration))
+            maxDuration.current = Math.max(maxDuration.current, a.duration);
           if (resumeAt.current > 0 && resumeAt.current < a.duration - 2) {
             a.currentTime = resumeAt.current;
             setTime(resumeAt.current);
           }
           resumeAt.current = 0;
         }}
-        onDurationChange={(e) => setDuration(e.currentTarget.duration)}
-        onTimeUpdate={(e) => setTime(e.currentTarget.currentTime)}
+        onDurationChange={(e) => {
+          const d = e.currentTarget.duration;
+          setDuration(d);
+          if (Number.isFinite(d))
+            maxDuration.current = Math.max(maxDuration.current, d);
+        }}
+        onTimeUpdate={(e) => {
+          const t = e.currentTarget.currentTime;
+          setTime(t);
+          // ignore the 0 reported right after a reload, before we seek back
+          if (resumeAt.current === 0) lastPos.current = t;
+          // playing smoothly again: give future glitches a full set of retries
+          const r = retry.current;
+          if (r.count > 0 && t > r.at + 30) {
+            retry.current = { ...r, count: 0, at: -1 };
+          }
+        }}
         onProgress={(e) => {
           const b = e.currentTarget.buffered;
           if (b.length) setBuffered(b.end(b.length - 1));
@@ -276,8 +467,14 @@ export function ChantPlayer({ chants }: { chants: Chant[] }) {
           </div>
           <div className="min-w-0 flex-1">
             <p className="text-xs uppercase tracking-wider text-neutral-500">
-              {loading ? "Loading…" : playing ? "Now playing" : "Paused"} ·{" "}
-              {index + 1} / {chants.length}
+              {reconnecting
+                ? "Reconnecting…"
+                : loading
+                  ? "Loading…"
+                  : playing
+                    ? "Now playing"
+                    : "Paused"}{" "}
+              · {index + 1} / {chants.length}
             </p>
             <p className="truncate text-lg leading-snug" title={current?.title}>
               {current?.title}
